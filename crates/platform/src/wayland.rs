@@ -4,8 +4,8 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -29,7 +29,7 @@ const ID: &str = "dictation";
 const FALLBACK: &str = "Set a compositor shortcut to run swiftsay --toggle";
 const APP_ICON_PNG: &[u8] =
     include_bytes!("../../../release/icons/hicolor/256x256/apps/in.bitmask.SwiftSay.png");
-static HOST_APP_REGISTERED: AtomicBool = AtomicBool::new(false);
+static HOST_APP_REGISTRATION: OnceLock<tokio::sync::Mutex<bool>> = OnceLock::new();
 
 enum PortalCommand {
     Rebind(Shortcut),
@@ -42,6 +42,7 @@ enum SessionOutcome {
     Restart {
         shortcut: Shortcut,
         prompt_bind: bool,
+        preserve_status: bool,
     },
     Failed(String),
 }
@@ -54,11 +55,15 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn new() -> Self {
+    fn new(auto_restore: bool) -> Self {
         Self {
             status: Mutex::new(None),
             active_trigger: Mutex::new(None),
-            shortcut_status: Mutex::new(ShortcutStatus::NeedsApproval),
+            shortcut_status: Mutex::new(if auto_restore {
+                ShortcutStatus::PendingConfirmation
+            } else {
+                ShortcutStatus::NeedsApproval
+            }),
             revision: AtomicU64::new(1),
         }
     }
@@ -103,16 +108,18 @@ impl Portal {
                 PlatformError::Message(format!("Could not start shortcut portal worker: {error}"))
             })?;
         let (commands, mut command_rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(SharedState::new());
+        let shared = Arc::new(SharedState::new(has_saved_binding()));
         let worker_shared = shared.clone();
         let worker = thread::spawn(move || {
             runtime.block_on(async move {
                 let mut current = shortcut;
                 let mut prompt_bind = false;
+                let mut preserve_status = false;
                 loop {
                     match observe(
                         current.clone(),
                         prompt_bind,
+                        preserve_status,
                         &callback,
                         &worker_shared,
                         &mut command_rx,
@@ -123,9 +130,11 @@ impl Portal {
                         SessionOutcome::Restart {
                             shortcut: next,
                             prompt_bind: next_prompt,
+                            preserve_status: next_preserve,
                         } => {
                             current = next;
                             prompt_bind = next_prompt;
+                            preserve_status = next_preserve;
                         }
                         SessionOutcome::Failed(message) => {
                             worker_shared.set_active_trigger(None);
@@ -136,9 +145,11 @@ impl Portal {
                                 Some(PortalCommand::Rebind(next)) => {
                                     current = next;
                                     prompt_bind = false;
+                                    preserve_status = false;
                                 }
                                 Some(PortalCommand::Configure) => {
                                     prompt_bind = true;
+                                    preserve_status = false;
                                 }
                                 Some(PortalCommand::Shutdown) | None => break,
                             }
@@ -419,8 +430,81 @@ fn ensure_desktop_entry() {
     }
 }
 
+fn binding_marker_path() -> Option<PathBuf> {
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".config"))
+        })?;
+    Some(config_home.join("swiftsay").join("global-shortcut-bound"))
+}
+
+fn has_saved_binding_at(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .is_some_and(|contents| !contents.trim().is_empty())
+}
+
+fn save_binding_marker_at(path: &Path, trigger: &str) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if builder.create(parent).is_err() {
+        return;
+    }
+    let value = trigger.trim();
+    let content = if value.is_empty() { "bound" } else { value };
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+        {
+            let _ = file.write_all(content.as_bytes());
+        }
+    }
+}
+
+fn clear_binding_marker_at(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+fn has_saved_binding() -> bool {
+    binding_marker_path().is_some_and(|path| has_saved_binding_at(&path))
+}
+
+fn save_binding_marker(trigger: &str) {
+    if let Some(path) = binding_marker_path() {
+        save_binding_marker_at(&path, trigger);
+    }
+}
+
+fn clear_binding_marker() {
+    if let Some(path) = binding_marker_path() {
+        clear_binding_marker_at(&path);
+    }
+}
+
 pub(crate) async fn register_host_app_once() {
-    if HOST_APP_REGISTERED.load(Ordering::Relaxed) {
+    let mutex = HOST_APP_REGISTRATION.get_or_init(|| tokio::sync::Mutex::new(false));
+    let mut registered = mutex.lock().await;
+    if *registered {
         return;
     }
     ensure_desktop_entry();
@@ -429,8 +513,11 @@ pub(crate) async fn register_host_app_once() {
     };
     // xdg-desktop-portal >= 1.20 requires unsandboxed apps to register an app ID
     // via org.freedesktop.host.portal.Registry before GlobalShortcuts.CreateSession.
-    if ashpd::register_host_app(app_id).await.is_ok() {
-        HOST_APP_REGISTERED.store(true, Ordering::Relaxed);
+    if matches!(
+        timeout(Duration::from_secs(5), ashpd::register_host_app(app_id)).await,
+        Ok(Ok(()))
+    ) {
+        *registered = true;
     }
 }
 
@@ -473,9 +560,13 @@ async fn bind_dictation_interruptible(
     session: &ashpd::desktop::Session<'_, GlobalShortcuts<'_>>,
     shortcut: &Shortcut,
     commands: &mut UnboundedReceiver<PortalCommand>,
+    notify_if_slow: Option<&SharedState>,
 ) -> BindOutcome {
     let bind = bind_dictation(portal, session, shortcut);
     pin_mut!(bind);
+    let slow_notice = tokio::time::sleep(Duration::from_millis(500));
+    pin_mut!(slow_notice);
+    let mut notified_pending = notify_if_slow.is_none();
     loop {
         tokio::select! {
             result = &mut bind => {
@@ -483,6 +574,16 @@ async fn bind_dictation_interruptible(
                     Ok(trigger) => BindOutcome::Bound(trigger),
                     Err(error) => BindOutcome::Failed(error),
                 };
+            }
+            _ = &mut slow_notice, if !notified_pending => {
+                notified_pending = true;
+                if let Some(shared) = notify_if_slow {
+                    shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
+                    shared.set_status(Some(
+                        "Approve the dictation shortcut in your desktop’s Global Shortcuts dialog…"
+                            .into(),
+                    ));
+                }
             }
             command = commands.recv() => {
                 if matches!(command, Some(PortalCommand::Shutdown) | None) {
@@ -496,6 +597,7 @@ async fn bind_dictation_interruptible(
 async fn observe(
     mut shortcut: Shortcut,
     prompt_bind: bool,
+    preserve_status: bool,
     callback: &Callback,
     shared: &SharedState,
     commands: &mut UnboundedReceiver<PortalCommand>,
@@ -504,7 +606,11 @@ async fn observe(
         register_host_app_once().await;
         let portal = GlobalShortcuts::new().await?;
         let session = portal.create_session().await?;
-        HOST_APP_REGISTERED.store(true, Ordering::Relaxed);
+        if let Some(mutex) = HOST_APP_REGISTRATION.get()
+            && let Ok(mut registered) = mutex.try_lock()
+        {
+            *registered = true;
+        }
         Ok::<_, ashpd::Error>((portal, session))
     })
     .await
@@ -550,8 +656,10 @@ async fn observe(
     };
     pin_mut!(closed);
 
-    // Check silently whether the desktop already has a saved shortcut for SwiftSay.
-    // Never pop up a system approval dialog automatically on launch if none is bound yet.
+    // Check silently whether the compositor already lists a shortcut on this session.
+    // GNOME's xdg-desktop-portal-gnome returns an empty list on every fresh session until
+    // BindShortcuts is called, even when the shortcut is already saved in GNOME Settings,
+    // so also check our persisted marker from a previous approved binding.
     let existing = match timeout(Duration::from_secs(5), portal.list_shortcuts(&session)).await {
         Ok(Ok(request)) => request
             .response()
@@ -559,24 +667,30 @@ async fn observe(
             .and_then(|listed| find_trigger(listed.shortcuts())),
         _ => None,
     };
+    let restoring = existing.is_some() || has_saved_binding();
 
     let mut bound = false;
-    if existing.is_some() || prompt_bind {
+    if restoring || prompt_bind {
         if prompt_bind {
             shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
             shared.set_status(Some(
                 "Approve the dictation shortcut in your desktop’s Global Shortcuts dialog…".into(),
             ));
         }
-        match bind_dictation_interruptible(&portal, &session, &shortcut, commands).await {
+        let notify_if_slow = (!prompt_bind).then_some(shared);
+        match bind_dictation_interruptible(&portal, &session, &shortcut, commands, notify_if_slow)
+            .await
+        {
             BindOutcome::Bound(Some(actual)) => {
                 bound = true;
+                save_binding_marker(&actual);
                 shared.set_active_trigger(Some(actual));
                 shared.set_shortcut_status(ShortcutStatus::Active);
                 shared.set_status(None);
             }
             BindOutcome::Bound(None) => {
                 bound = true;
+                clear_binding_marker();
                 shared.set_active_trigger(None);
                 shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
                 shared.set_status(Some(
@@ -590,8 +704,10 @@ async fn observe(
             }
             BindOutcome::Failed(message) => {
                 let _ = session.close().await;
-                if prompt_bind {
-                    // User cancelled or closed the approval prompt — return cleanly to the voluntary state.
+                clear_binding_marker();
+                if prompt_bind || restoring {
+                    // User cancelled or closed the approval prompt, or a previously saved
+                    // binding was removed externally — return cleanly to the voluntary state.
                     shared.set_active_trigger(None);
                     shared.set_shortcut_status(ShortcutStatus::NeedsApproval);
                     shared.set_status(Some(format!(
@@ -600,6 +716,7 @@ async fn observe(
                     return SessionOutcome::Restart {
                         shortcut,
                         prompt_bind: false,
+                        preserve_status: true,
                     };
                 }
                 return SessionOutcome::Failed(message);
@@ -608,7 +725,9 @@ async fn observe(
     } else {
         shared.set_active_trigger(None);
         shared.set_shortcut_status(ShortcutStatus::NeedsApproval);
-        shared.set_status(None);
+        if !preserve_status {
+            shared.set_status(None);
+        }
     }
 
     let mut pressed = false;
@@ -623,17 +742,25 @@ async fn observe(
                                 "Approve the dictation shortcut in your desktop’s Global Shortcuts dialog…"
                                     .into(),
                             ));
-                            match bind_dictation_interruptible(&portal, &session, &shortcut, commands)
-                                .await
+                            match bind_dictation_interruptible(
+                                &portal,
+                                &session,
+                                &shortcut,
+                                commands,
+                                None,
+                            )
+                            .await
                             {
                                 BindOutcome::Bound(Some(actual)) => {
                                     bound = true;
+                                    save_binding_marker(&actual);
                                     shared.set_active_trigger(Some(actual));
                                     shared.set_shortcut_status(ShortcutStatus::Active);
                                     shared.set_status(None);
                                 }
                                 BindOutcome::Bound(None) => {
                                     bound = true;
+                                    clear_binding_marker();
                                     shared.set_active_trigger(None);
                                     shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
                                     shared.set_status(Some(
@@ -647,6 +774,7 @@ async fn observe(
                                 }
                                 BindOutcome::Failed(message) => {
                                     let _ = session.close().await;
+                                    clear_binding_marker();
                                     shared.set_active_trigger(None);
                                     shared.set_shortcut_status(ShortcutStatus::NeedsApproval);
                                     shared.set_status(Some(format!(
@@ -655,6 +783,7 @@ async fn observe(
                                     return SessionOutcome::Restart {
                                         shortcut,
                                         prompt_bind: false,
+                                        preserve_status: true,
                                     };
                                 }
                             }
@@ -735,6 +864,7 @@ async fn observe(
                         }
                         if !event.shortcuts().iter().any(|shortcut| shortcut.id() == ID) {
                             bound = false;
+                            clear_binding_marker();
                             shared.set_active_trigger(None);
                             shared.set_shortcut_status(ShortcutStatus::NeedsApproval);
                             shared.set_status(Some(
@@ -745,11 +875,13 @@ async fn observe(
                         }
                         let updated = find_trigger(event.shortcuts());
                         shared.set_active_trigger(updated.clone());
-                        if updated.is_some() {
+                        if let Some(actual) = updated.as_deref() {
                             bound = true;
+                            save_binding_marker(actual);
                             shared.set_shortcut_status(ShortcutStatus::Active);
                             shared.set_status(None);
                         } else {
+                            clear_binding_marker();
                             shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
                             shared.set_status(Some(
                                 "No global shortcut is assigned. Open your desktop’s Global Shortcuts dialog to bind one."
@@ -817,5 +949,44 @@ mod tests {
 
         let spaced = desktop_entry_contents(Path::new("/home/user/My Apps/swiftsay"));
         assert!(spaced.contains("Exec=\"/home/user/My Apps/swiftsay\"\n"));
+    }
+
+    #[test]
+    fn binding_marker_round_trips_and_clears() {
+        let dir = env::temp_dir().join(format!(
+            "swiftsay-wayland-marker-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("global-shortcut-bound");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!has_saved_binding_at(&path));
+        save_binding_marker_at(&path, "<Control>space");
+        assert!(has_saved_binding_at(&path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "<Control>space");
+
+        save_binding_marker_at(&path, "   ");
+        assert!(has_saved_binding_at(&path));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "bound");
+
+        clear_binding_marker_at(&path);
+        assert!(!has_saved_binding_at(&path));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_state_starts_pending_when_auto_restoring() {
+        let voluntary = SharedState::new(false);
+        assert_eq!(
+            *voluntary.shortcut_status.lock().unwrap(),
+            ShortcutStatus::NeedsApproval
+        );
+
+        let restoring = SharedState::new(true);
+        assert_eq!(
+            *restoring.shortcut_status.lock().unwrap(),
+            ShortcutStatus::PendingConfirmation
+        );
     }
 }
