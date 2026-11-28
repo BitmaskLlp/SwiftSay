@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+  "apps/desktop",
+  "crates/audio",
+  "crates/core",
+  "crates/formatting",
+  "crates/platform",
+  "crates/providers",
+  "crates/session",
+  "crates/storage",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/BitmaskLlp/SwiftSay"
+homepage = "https://github.com/BitmaskLlp/SwiftSay"
+description = "Native GPUI desktop voice dictation for Linux and Windows"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[patch.crates-io]
+# Linux kernel reports ENODATA; libc no longer exposes its legacy ENOATTR alias.
+xattr = { path = "vendor/xattr" }

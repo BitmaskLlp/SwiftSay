@@ -1,0 +1,22 @@
+[package]
+name = "swiftsay-providers"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+swiftsay-core = { path = "../core" }
+bytes = "1"
+http-body-util = "0.1"
+httpdate = "1"
+hyper = { version = "1", features = ["http1", "client"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "tls12", "ring"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "io-util", "sync"] }

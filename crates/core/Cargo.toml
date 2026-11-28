@@ -1,0 +1,4 @@
+[package]
+name = "swiftsay-core"
+version.workspace = true
+edition.workspace = true

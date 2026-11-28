@@ -1,0 +1,20 @@
+[package]
+name = "swiftsay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["x11", "wayland", "font-kit"] }
+gpui-component = "=0.5.1"
+chrono = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+swiftsay-audio = { path = "../../crates/audio" }
+swiftsay-core = { path = "../../crates/core" }
+swiftsay-formatting = { path = "../../crates/formatting" }
+swiftsay-platform = { path = "../../crates/platform" }
+swiftsay-providers = { path = "../../crates/providers" }
+swiftsay-session = { path = "../../crates/session" }
+swiftsay-storage = { path = "../../crates/storage" }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"

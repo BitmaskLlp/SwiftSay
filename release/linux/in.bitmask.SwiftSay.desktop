@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SwiftSay
+Comment=Dictate text with a keyboard shortcut
+Exec=/usr/bin/swiftsay
+Icon=/usr/share/icons/hicolor/256x256/apps/in.bitmask.SwiftSay.png
+Terminal=false
+Categories=Utility;Accessibility;
+StartupWMClass=in.bitmask.SwiftSay
