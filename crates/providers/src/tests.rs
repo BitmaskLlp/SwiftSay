@@ -103,9 +103,9 @@ async fn speech_wire_formats_and_response_models() {
     for (vendor, override_model, model, auth) in matrix {
         let wav = tiny_wav();
         let body = if vendor == SpeechVendor::Deepgram {
-            r#"{"results":{"channels":[{"alternatives":[{"transcript":"बहुत अच्छा 🦀"}]}]}}"#
+            r#"{"results":{"channels":[{"alternatives":[{"transcript":" बहुत अच्छा 🦀 "}]}]}}"#
         } else {
-            r#"{"text":"बहुत अच्छा 🦀"}"#
+            r#"{"text":" बहुत अच्छा 🦀 "}"#
         };
         let fixture = fixture(Some(response("200 OK", "", body)), Duration::from_secs(1));
         let mut config = SpeechConfig::new(vendor.clone(), "fixture-key".into());

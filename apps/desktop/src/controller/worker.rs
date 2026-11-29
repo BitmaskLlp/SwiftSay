@@ -141,6 +141,7 @@ impl Worker {
             let _ = shortcut_tx.try_send(Command::Shortcut(event));
         }) {
             Ok(platform) => {
+                platform.set_toggle_mode(worker.view.settings.toggle);
                 worker.last_shortcut_revision = platform.shortcut_revision();
                 worker.view.shortcut_notice =
                     invalid_shortcut_notice.or_else(|| platform.shortcut_error());

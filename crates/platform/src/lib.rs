@@ -348,6 +348,15 @@ impl Platform {
         ))
     }
 
+    pub fn set_toggle_mode(&self, toggle: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(portal) = &self.portal {
+            portal.set_toggle_mode(toggle);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = toggle;
+    }
+
     pub fn rebind(&self, shortcut: Shortcut) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         if let Some(desktop) = &self.x11 {

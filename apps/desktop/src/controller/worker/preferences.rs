@@ -49,6 +49,9 @@ impl Worker {
                     self.view.shortcut_notice = Some(error.to_string());
                 }
                 self.settings_readable = true;
+                if let Some(platform) = &self.platform {
+                    platform.set_toggle_mode(settings.toggle);
+                }
                 self.view.settings = settings;
                 self.rebuild_vocabulary();
                 self.view.settings_resets = self.view.settings_resets.wrapping_add(1);
@@ -207,7 +210,11 @@ impl Worker {
             return;
         }
         let endpoint_changed = self.view.settings.custom_endpoint != settings.custom_endpoint;
+        let toggle_changed = self.view.settings.toggle != settings.toggle;
         self.view.settings = settings;
+        if toggle_changed && let Some(platform) = &self.platform {
+            platform.set_toggle_mode(self.view.settings.toggle);
+        }
         self.retry = None;
         self.view.notice = Some("Settings saved.".into());
         match group {

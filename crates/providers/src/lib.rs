@@ -273,10 +273,11 @@ impl SpeechAdapter {
                 serde_json::from_slice(body).map_err(|_| ServiceError::InvalidResponse)?;
             response.text
         };
-        if text.trim().is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return Err(ServiceError::EmptyTranscript);
         }
-        Ok(text)
+        Ok(trimmed.to_owned())
     }
 }
 

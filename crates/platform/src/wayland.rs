@@ -5,10 +5,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ashpd::{
@@ -34,6 +34,7 @@ static HOST_APP_REGISTRATION: OnceLock<tokio::sync::Mutex<bool>> = OnceLock::new
 enum PortalCommand {
     Rebind(Shortcut),
     Configure,
+    ModeChanged,
     Shutdown,
 }
 
@@ -51,6 +52,7 @@ struct SharedState {
     status: Mutex<Option<String>>,
     active_trigger: Mutex<Option<String>>,
     shortcut_status: Mutex<ShortcutStatus>,
+    toggle_mode: AtomicBool,
     revision: AtomicU64,
 }
 
@@ -64,8 +66,17 @@ impl SharedState {
             } else {
                 ShortcutStatus::NeedsApproval
             }),
+            toggle_mode: AtomicBool::new(false),
             revision: AtomicU64::new(1),
         }
+    }
+
+    fn toggle_mode(&self) -> bool {
+        self.toggle_mode.load(Ordering::Acquire)
+    }
+
+    fn set_toggle_mode(&self, toggle: bool) {
+        self.toggle_mode.store(toggle, Ordering::Release);
     }
 
     fn set_status(&self, value: Option<String>) {
@@ -141,17 +152,22 @@ impl Portal {
                             worker_shared.set_shortcut_status(ShortcutStatus::Unavailable);
                             worker_shared.set_status(Some(format!("{message}. {FALLBACK}.")));
                             // Stay alive so a subsequent Rebind or Configure can retry.
-                            match command_rx.recv().await {
-                                Some(PortalCommand::Rebind(next)) => {
-                                    current = next;
-                                    prompt_bind = false;
-                                    preserve_status = false;
+                            loop {
+                                match command_rx.recv().await {
+                                    Some(PortalCommand::Rebind(next)) => {
+                                        current = next;
+                                        prompt_bind = false;
+                                        preserve_status = false;
+                                        break;
+                                    }
+                                    Some(PortalCommand::Configure) => {
+                                        prompt_bind = true;
+                                        preserve_status = false;
+                                        break;
+                                    }
+                                    Some(PortalCommand::ModeChanged) => continue,
+                                    Some(PortalCommand::Shutdown) | None => return,
                                 }
-                                Some(PortalCommand::Configure) => {
-                                    prompt_bind = true;
-                                    preserve_status = false;
-                                }
-                                Some(PortalCommand::Shutdown) | None => break,
                             }
                         }
                     }
@@ -193,6 +209,11 @@ impl Portal {
         self.commands.send(PortalCommand::Configure).map_err(|_| {
             PlatformError::Message("The Wayland shortcut portal worker is unavailable".into())
         })
+    }
+
+    pub(crate) fn set_toggle_mode(&self, toggle: bool) {
+        self.shared.set_toggle_mode(toggle);
+        let _ = self.commands.send(PortalCommand::ModeChanged);
     }
 }
 
@@ -255,9 +276,44 @@ fn trigger(shortcut: &Shortcut) -> String {
     parts.join("+")
 }
 
+fn clean_trigger_description(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("press "))
+        .map(|_| trimmed[6..].trim())
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn trigger_has_modifiers(raw: &str) -> bool {
+    let cleaned = clean_trigger_description(raw);
+    cleaned
+        .replace(['<', '>'], "+")
+        .split('+')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            matches!(
+                token.to_ascii_lowercase().as_str(),
+                "ctrl"
+                    | "control"
+                    | "primary"
+                    | "alt"
+                    | "shift"
+                    | "super"
+                    | "logo"
+                    | "meta"
+                    | "win"
+            )
+        })
+}
+
 fn trigger_matches(actual: &str, expected: &Shortcut) -> bool {
     let normalize = |raw: &str| {
-        raw.replace(['<', '>'], "+")
+        clean_trigger_description(raw)
+            .replace(['<', '>'], "+")
             .split('+')
             .map(str::trim)
             .filter(|token| !token.is_empty())
@@ -309,8 +365,304 @@ fn find_trigger(shortcuts: &[ashpd::desktop::global_shortcuts::Shortcut]) -> Opt
     shortcuts
         .iter()
         .find(|shortcut| shortcut.id() == ID)
-        .map(|shortcut| shortcut.trigger_description().trim().to_owned())
+        .map(|shortcut| clean_trigger_description(shortcut.trigger_description()))
         .filter(|description| !description.is_empty())
+}
+
+const BOUNCE_WINDOW: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RepeatConfig {
+    enabled: bool,
+    delay: Duration,
+    interval: Duration,
+}
+
+impl Default for RepeatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            delay: Duration::from_millis(500),
+            interval: Duration::from_millis(30),
+        }
+    }
+}
+
+fn parse_gsettings_u64(raw: &str) -> Option<u64> {
+    raw.split_whitespace().last()?.parse::<u64>().ok()
+}
+
+fn read_keyboard_repeat_config() -> RepeatConfig {
+    let mut config = RepeatConfig::default();
+    let read_gsetting = |key: &str| -> Option<String> {
+        std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.peripherals.keyboard", key])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|value| value.trim().to_owned())
+    };
+    if let Some(enabled) = read_gsetting("repeat") {
+        if enabled == "false" {
+            config.enabled = false;
+        } else if enabled == "true" {
+            config.enabled = true;
+        }
+    }
+    if let Some(delay) = read_gsetting("delay").and_then(|raw| parse_gsettings_u64(&raw)) {
+        config.delay = Duration::from_millis(delay.clamp(100, 2000));
+    }
+    if let Some(interval) =
+        read_gsetting("repeat-interval").and_then(|raw| parse_gsettings_u64(&raw))
+    {
+        config.interval = Duration::from_millis(interval.clamp(15, 250));
+    }
+    config
+}
+
+/// Reconciles Wayland `GlobalShortcuts` `Activated`/`Deactivated` signals across
+/// compositor quirks (notably GNOME/Mutter dropping `Deactivated` when a modifier
+/// key is released before the main key, and emitting repeated `Activated` signals
+/// while a shortcut is held down).
+#[derive(Debug)]
+struct SignalTracker {
+    repeat: RepeatConfig,
+    shortcut_has_modifiers: bool,
+    pressed: bool,
+    pressed_at: Option<Instant>,
+    last_activated_at: Option<Instant>,
+    repeat_count: u32,
+    observed_interval: Option<Duration>,
+    observed_delay: Option<Duration>,
+    compositor_repeats: bool,
+    pending_toggle_probe: Option<Instant>,
+}
+
+impl SignalTracker {
+    fn new(repeat: RepeatConfig, shortcut_has_modifiers: bool) -> Self {
+        Self {
+            repeat,
+            shortcut_has_modifiers,
+            pressed: false,
+            pressed_at: None,
+            last_activated_at: None,
+            repeat_count: 0,
+            observed_interval: None,
+            observed_delay: None,
+            compositor_repeats: false,
+            pending_toggle_probe: None,
+        }
+    }
+
+    fn is_pressed(&self) -> bool {
+        self.pressed
+    }
+
+    fn reset_press(&mut self) {
+        self.pressed = false;
+        self.pressed_at = None;
+        self.last_activated_at = None;
+        self.repeat_count = 0;
+        self.pending_toggle_probe = None;
+    }
+
+    fn on_shortcut_changed(&mut self, has_modifiers: bool) {
+        self.shortcut_has_modifiers = has_modifiers;
+        self.compositor_repeats = false;
+        self.observed_interval = None;
+        self.observed_delay = None;
+        self.reset_press();
+    }
+
+    fn on_mode_changed(&mut self) {
+        self.pending_toggle_probe = None;
+    }
+
+    fn repeat_gap_limit(&self) -> Duration {
+        let base = self.observed_interval.unwrap_or(self.repeat.interval);
+        base.saturating_mul(4)
+            .clamp(Duration::from_millis(150), Duration::from_millis(280))
+    }
+
+    fn probe_window(&self) -> Duration {
+        let base = self.observed_interval.unwrap_or(self.repeat.interval);
+        base.saturating_mul(3)
+            .clamp(Duration::from_millis(95), Duration::from_millis(180))
+    }
+
+    fn initial_repeat_window(&self) -> Option<(Duration, Duration)> {
+        if !self.repeat.enabled && !self.compositor_repeats {
+            return None;
+        }
+        let delay = self.observed_delay.unwrap_or(self.repeat.delay);
+        let min_delay = delay
+            .saturating_sub(Duration::from_millis(90))
+            .max(BOUNCE_WINDOW);
+        let max_delay = delay + Duration::from_millis(180);
+        Some((min_delay, max_delay))
+    }
+
+    fn short_hold_fallback_delay(&self) -> Duration {
+        let delay = self
+            .observed_delay
+            .map_or(self.repeat.delay, |observed| observed.max(self.repeat.delay));
+        delay + Duration::from_millis(320)
+    }
+
+    fn record_interval(&mut self, gap: Duration) {
+        if gap < Duration::from_millis(10) || gap > Duration::from_millis(250) {
+            return;
+        }
+        self.observed_interval = Some(match self.observed_interval {
+            Some(prev) => Duration::from_millis(
+                ((prev.as_millis() * 3 + gap.as_millis()) / 4) as u64,
+            ),
+            None => gap,
+        });
+    }
+
+    fn on_activated(&mut self, now: Instant, toggle_mode: bool) -> Vec<ShortcutEvent> {
+        if !self.pressed {
+            self.pressed = true;
+            self.pressed_at = Some(now);
+            self.last_activated_at = Some(now);
+            self.repeat_count = 0;
+            self.pending_toggle_probe = None;
+            return vec![ShortcutEvent::Pressed];
+        }
+
+        let since_last = now.saturating_duration_since(self.last_activated_at.unwrap_or(now));
+        let since_press = now.saturating_duration_since(self.pressed_at.unwrap_or(now));
+
+        if self.pending_toggle_probe.is_some() {
+            if since_last <= self.repeat_gap_limit() {
+                self.pending_toggle_probe = None;
+                self.compositor_repeats = true;
+                self.repeat_count = self.repeat_count.saturating_add(1).max(2);
+                self.record_interval(since_last);
+                self.last_activated_at = Some(now);
+                return Vec::new();
+            }
+            // Stale probe; treat as a fresh press.
+            self.pending_toggle_probe = None;
+            self.pressed_at = Some(now);
+            self.last_activated_at = Some(now);
+            self.repeat_count = 0;
+            return vec![ShortcutEvent::Pressed];
+        }
+
+        if self.repeat_count > 0 {
+            if since_last <= self.repeat_gap_limit() {
+                self.compositor_repeats = true;
+                self.repeat_count = self.repeat_count.saturating_add(1);
+                self.record_interval(since_last);
+                self.last_activated_at = Some(now);
+                return Vec::new();
+            }
+            // The previous repeat stream ended without Deactivated; this is a new press.
+            self.pressed_at = Some(now);
+            self.last_activated_at = Some(now);
+            self.repeat_count = 0;
+            return vec![ShortcutEvent::Pressed];
+        }
+
+        if since_last < BOUNCE_WINDOW {
+            self.repeat_count = 1;
+            self.compositor_repeats = true;
+            self.last_activated_at = Some(now);
+            return Vec::new();
+        }
+
+        if let Some((min_delay, max_delay)) = self.initial_repeat_window()
+            && since_press >= min_delay
+            && since_press <= max_delay
+        {
+            if toggle_mode {
+                self.pending_toggle_probe = Some(now + self.probe_window());
+                self.last_activated_at = Some(now);
+                return Vec::new();
+            }
+            self.repeat_count = 1;
+            self.observed_delay = Some(since_press);
+            self.last_activated_at = Some(now);
+            return Vec::new();
+        }
+
+        // Previous Deactivated was missed (e.g., modifier released before key on Mutter).
+        // Treat this Activated as a brand-new physical press so activation never stalls.
+        self.pressed_at = Some(now);
+        self.last_activated_at = Some(now);
+        self.repeat_count = 0;
+        self.pending_toggle_probe = None;
+        vec![ShortcutEvent::Pressed]
+    }
+
+    fn on_deactivated(&mut self) -> Vec<ShortcutEvent> {
+        let mut events = Vec::new();
+        if self.pending_toggle_probe.take().is_some() {
+            // Deactivated arrived during the toggle probe: this was a genuine tap, not a hold.
+            events.push(ShortcutEvent::Pressed);
+        }
+        if self.pressed {
+            self.reset_press();
+            events.push(ShortcutEvent::Released);
+        }
+        events
+    }
+
+    fn next_deadline(&self, toggle_mode: bool) -> Option<Instant> {
+        if let Some(probe) = self.pending_toggle_probe {
+            return Some(probe);
+        }
+        if self.pressed && self.repeat_count > 0 {
+            return self.last_activated_at.map(|t| t + self.repeat_gap_limit());
+        }
+        if self.pressed
+            && !toggle_mode
+            && self.compositor_repeats
+            && self.shortcut_has_modifiers
+            && self.repeat_count == 0
+        {
+            return self
+                .pressed_at
+                .map(|t| t + self.short_hold_fallback_delay());
+        }
+        None
+    }
+
+    fn on_timeout(&mut self, now: Instant, toggle_mode: bool) -> Vec<ShortcutEvent> {
+        if let Some(deadline) = self.pending_toggle_probe
+            && now >= deadline
+        {
+            self.pending_toggle_probe = None;
+            self.pressed_at = self.last_activated_at;
+            self.repeat_count = 0;
+            return vec![ShortcutEvent::Pressed];
+        }
+        if self.pressed
+            && self.repeat_count > 0
+            && self
+                .last_activated_at
+                .is_some_and(|t| now >= t + self.repeat_gap_limit())
+        {
+            self.reset_press();
+            return vec![ShortcutEvent::Released];
+        }
+        if self.pressed
+            && !toggle_mode
+            && self.compositor_repeats
+            && self.shortcut_has_modifiers
+            && self.repeat_count == 0
+            && self
+                .pressed_at
+                .is_some_and(|t| now >= t + self.short_hold_fallback_delay())
+        {
+            self.reset_press();
+            return vec![ShortcutEvent::Released];
+        }
+        Vec::new()
+    }
 }
 
 fn desktop_exec_quote(path: &Path) -> String {
@@ -730,11 +1082,36 @@ async fn observe(
         }
     }
 
-    let mut pressed = false;
+    let initial_has_modifiers = shared
+        .active_trigger
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(trigger_has_modifiers)
+        .unwrap_or_else(|| !shortcut.modifiers.is_empty());
+    let mut tracker = SignalTracker::new(read_keyboard_repeat_config(), initial_has_modifiers);
     loop {
+        let toggle_mode = shared.toggle_mode();
+        let deadline = tracker.next_deadline(toggle_mode);
+        let timer = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(timer);
+
         tokio::select! {
+            _ = &mut timer, if deadline.is_some() => {
+                for event in tracker.on_timeout(Instant::now(), shared.toggle_mode()) {
+                    callback(event);
+                }
+            }
             command = commands.recv() => {
                 match command {
+                    Some(PortalCommand::ModeChanged) => {
+                        tracker.on_mode_changed();
+                    }
                     Some(PortalCommand::Configure) => {
                         if !bound {
                             shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
@@ -753,6 +1130,7 @@ async fn observe(
                             {
                                 BindOutcome::Bound(Some(actual)) => {
                                     bound = true;
+                                    tracker.on_shortcut_changed(trigger_has_modifiers(&actual));
                                     save_binding_marker(&actual);
                                     shared.set_active_trigger(Some(actual));
                                     shared.set_shortcut_status(ShortcutStatus::Active);
@@ -760,6 +1138,7 @@ async fn observe(
                                 }
                                 BindOutcome::Bound(None) => {
                                     bound = true;
+                                    tracker.on_shortcut_changed(!shortcut.modifiers.is_empty());
                                     clear_binding_marker();
                                     shared.set_active_trigger(None);
                                     shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
@@ -808,8 +1187,8 @@ async fn observe(
                                 shared.set_shortcut_status(ShortcutStatus::Active);
                                 shared.set_status(None);
                             } else {
-                                if pressed {
-                                    pressed = false;
+                                if tracker.is_pressed() {
+                                    tracker.reset_press();
                                     callback(ShortcutEvent::Cancel);
                                 }
                                 let desired = format_display(&shortcut);
@@ -852,9 +1231,13 @@ async fn observe(
                             continue;
                         }
                         let active = header.member().is_some_and(|name| name.as_str() == "Activated");
-                        if pressed != active {
-                            pressed = active;
-                            callback(if active { ShortcutEvent::Pressed } else { ShortcutEvent::Released });
+                        let events = if active {
+                            tracker.on_activated(Instant::now(), shared.toggle_mode())
+                        } else {
+                            tracker.on_deactivated()
+                        };
+                        for shortcut_event in events {
+                            callback(shortcut_event);
                         }
                     }
                     Some("ShortcutsChanged") => {
@@ -864,6 +1247,7 @@ async fn observe(
                         }
                         if !event.shortcuts().iter().any(|shortcut| shortcut.id() == ID) {
                             bound = false;
+                            tracker.on_shortcut_changed(!shortcut.modifiers.is_empty());
                             clear_binding_marker();
                             shared.set_active_trigger(None);
                             shared.set_shortcut_status(ShortcutStatus::NeedsApproval);
@@ -877,10 +1261,12 @@ async fn observe(
                         shared.set_active_trigger(updated.clone());
                         if let Some(actual) = updated.as_deref() {
                             bound = true;
+                            tracker.on_shortcut_changed(trigger_has_modifiers(actual));
                             save_binding_marker(actual);
                             shared.set_shortcut_status(ShortcutStatus::Active);
                             shared.set_status(None);
                         } else {
+                            tracker.on_shortcut_changed(!shortcut.modifiers.is_empty());
                             clear_binding_marker();
                             shared.set_shortcut_status(ShortcutStatus::PendingConfirmation);
                             shared.set_status(Some(
@@ -937,8 +1323,129 @@ mod tests {
         };
         assert!(trigger_matches("Ctrl+Alt+Space", &shortcut));
         assert!(trigger_matches("<Control><Alt>space", &shortcut));
+        assert!(trigger_matches("Press <Control><Alt>space", &shortcut));
         assert!(trigger_matches("<Primary><Alt>space", &shortcut));
         assert!(!trigger_matches("Ctrl+Shift+Space", &shortcut));
+        assert_eq!(
+            clean_trigger_description("Press <Control>space"),
+            "<Control>space"
+        );
+        assert!(trigger_has_modifiers("Press <Control>space"));
+        assert!(!trigger_has_modifiers("Press F8"));
+    }
+
+    #[test]
+    fn signal_tracker_toggle_mode_recovers_when_deactivated_is_dropped() {
+        let mut tracker = SignalTracker::new(RepeatConfig::default(), true);
+        let t0 = Instant::now();
+
+        // Tap 1: Activated arrives, Ctrl released before Space so Mutter drops Deactivated.
+        assert_eq!(
+            tracker.on_activated(t0, true),
+            vec![ShortcutEvent::Pressed]
+        );
+
+        // Tap 2 (2s later): must activate cleanly even though Deactivated never arrived.
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            tracker.on_activated(t1, true),
+            vec![ShortcutEvent::Pressed]
+        );
+
+        // Tap 3 (300ms later, earlier than repeat delay): must activate immediately.
+        let t2 = t1 + Duration::from_millis(300);
+        assert_eq!(
+            tracker.on_activated(t2, true),
+            vec![ShortcutEvent::Pressed]
+        );
+
+        // Tap 4 right inside the 500ms repeat-delay window: held for probe, then fires on timeout.
+        let t3 = t2 + Duration::from_millis(500);
+        assert!(tracker.on_activated(t3, true).is_empty());
+        let deadline = tracker.next_deadline(true).unwrap();
+        assert_eq!(
+            tracker.on_timeout(deadline, true),
+            vec![ShortcutEvent::Pressed]
+        );
+    }
+
+    #[test]
+    fn signal_tracker_toggle_mode_suppresses_autorepeat_during_accidental_hold() {
+        let mut tracker = SignalTracker::new(RepeatConfig::default(), true);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            tracker.on_activated(t0, true),
+            vec![ShortcutEvent::Pressed]
+        );
+        // Key held past 500ms delay: first repeat starts probe, second repeat 30ms later confirms repeat.
+        assert!(tracker.on_activated(t0 + Duration::from_millis(500), true).is_empty());
+        assert!(tracker.on_activated(t0 + Duration::from_millis(530), true).is_empty());
+        assert!(tracker.on_activated(t0 + Duration::from_millis(560), true).is_empty());
+
+        // Modifier released first -> Deactivated dropped -> repeat watchdog resets pressed cleanly.
+        let deadline = tracker.next_deadline(true).unwrap();
+        assert_eq!(
+            tracker.on_timeout(deadline, true),
+            vec![ShortcutEvent::Released]
+        );
+        assert!(!tracker.is_pressed());
+
+        // Subsequent tap activates immediately.
+        assert_eq!(
+            tracker.on_activated(deadline + Duration::from_millis(50), true),
+            vec![ShortcutEvent::Pressed]
+        );
+    }
+
+    #[test]
+    fn signal_tracker_hold_mode_emits_release_when_modifier_lifted_first() {
+        let mut tracker = SignalTracker::new(RepeatConfig::default(), true);
+        let t0 = Instant::now();
+
+        // Hold for 1.2s with 30ms repeats, then release Ctrl before Space (no Deactivated).
+        assert_eq!(
+            tracker.on_activated(t0, false),
+            vec![ShortcutEvent::Pressed]
+        );
+        let mut t = t0 + Duration::from_millis(500);
+        for _ in 0..20 {
+            assert!(tracker.on_activated(t, false).is_empty());
+            t += Duration::from_millis(30);
+        }
+        // Watchdog fires shortly after repeat stream stops.
+        let deadline = tracker.next_deadline(false).unwrap();
+        assert_eq!(
+            tracker.on_timeout(deadline, false),
+            vec![ShortcutEvent::Released]
+        );
+        assert!(!tracker.is_pressed());
+
+        // Next hold activates cleanly and handles normal Deactivated immediately.
+        let t_next = deadline + Duration::from_millis(200);
+        assert_eq!(
+            tracker.on_activated(t_next, false),
+            vec![ShortcutEvent::Pressed]
+        );
+        assert_eq!(
+            tracker.on_deactivated(),
+            vec![ShortcutEvent::Released]
+        );
+        assert!(!tracker.is_pressed());
+    }
+
+    #[test]
+    fn signal_tracker_non_repeating_compositor_never_times_out_long_hold() {
+        let mut tracker = SignalTracker::new(RepeatConfig::default(), true);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            tracker.on_activated(t0, false),
+            vec![ShortcutEvent::Pressed]
+        );
+        // No repeats observed yet, so no watchdog deadline should cut off a long hold.
+        assert!(tracker.next_deadline(false).is_none());
+        assert_eq!(tracker.on_deactivated(), vec![ShortcutEvent::Released]);
     }
 
     #[test]

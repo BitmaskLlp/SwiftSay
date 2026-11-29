@@ -2,7 +2,9 @@ use gpui_component::input::Input;
 use swiftsay_platform::{AutoPasteStatus, Backend, ShortcutStatus};
 
 use super::*;
-use crate::controller::{provider_label, shortcut_keycaps, speech_vendor_for};
+use crate::controller::{
+    provider_label, shortcut_can_leak_text_on_hold, shortcut_keycaps, speech_vendor_for,
+};
 
 const SHORTCUT_PRESETS: [&str; 4] = ["Ctrl+Shift+Space", "Ctrl+Alt+Space", "Ctrl+Space", "F8"];
 
@@ -631,6 +633,69 @@ impl Desktop {
                 true,
             ));
 
+        let hold_repeat_warning = (wayland
+            && !settings.toggle
+            && shortcut_can_leak_text_on_hold(&display_shortcut))
+        .then(|| {
+            let current = display_shortcut.clone();
+            div()
+                .p_3()
+                .rounded_lg()
+                .bg(color(cx, TINT))
+                .border_1()
+                .border_color(color(cx, LINE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    column()
+                        .gap_1()
+                        .flex_1()
+                        .min_w(px(240.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(format!(
+                                    "Holding {current} on Wayland can type extra spaces/characters"
+                                )),
+                        )
+                        .child(small(
+                            cx,
+                            "When a modifier lifts slightly before a typing key like Space, your desktop repeats that key into the active editor. Use a non-typing key like F8 for Hold to dictate, or switch to Press to toggle.",
+                        )),
+                )
+                .child(
+                    row()
+                        .child(action(
+                            "hold-use-f8",
+                            "Use F8",
+                            true,
+                            cx,
+                            |this, _, cx| {
+                                this.apply_shortcut("F8".to_owned(), cx);
+                            },
+                        ))
+                        .child(action(
+                            "hold-switch-toggle",
+                            "Switch to Press to toggle",
+                            false,
+                            cx,
+                            |this, _, cx| {
+                                this.stop_shortcut_capture(cx);
+                                let mut updated = this.snapshot.settings.clone();
+                                updated.toggle = true;
+                                this.command(
+                                    Command::Save(updated, SettingsGroup::Dictation),
+                                    cx,
+                                );
+                            },
+                        )),
+                )
+        });
+
         let footer_hint = if wayland {
             "On Wayland, switching hotkeys opens your desktop’s Global Shortcuts dialog so the old hotkey is cleanly replaced."
         } else {
@@ -738,7 +803,8 @@ impl Desktop {
                     .flex_col()
                     .gap_2()
                     .child(small(cx, "Activation mode"))
-                    .child(modes),
+                    .child(modes)
+                    .when_some(hold_repeat_warning, |el, warning| el.child(warning)),
             )
             .child(small(cx, footer_hint))
     }

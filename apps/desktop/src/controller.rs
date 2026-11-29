@@ -17,7 +17,7 @@ use worker::Worker;
 
 pub use choices::{
     ALL_PROVIDERS, format_shortcut, parse_shortcut, provider_label, provider_monogram,
-    provider_tagline, shortcut_keycaps, speech_vendor_for,
+    provider_tagline, shortcut_can_leak_text_on_hold, shortcut_keycaps, speech_vendor_for,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

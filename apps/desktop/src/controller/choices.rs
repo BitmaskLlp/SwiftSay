@@ -103,7 +103,14 @@ fn parse_function_key(raw: &str) -> Option<String> {
 
 pub fn parse_shortcut(value: &str) -> Result<Shortcut, String> {
     let parser = || {
-        let normalized = value.replace(['<', '>'], "+");
+        let trimmed = value.trim();
+        let without_prefix = trimmed
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("press "))
+            .map(|_| trimmed[6..].trim())
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(trimmed);
+        let normalized = without_prefix.replace(['<', '>'], "+");
         let mut tokens: Vec<_> = normalized
             .split('+')
             .map(str::trim)
@@ -185,6 +192,25 @@ pub fn shortcut_keycaps(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Returns true when a modifier + typing-key chord (such as `Ctrl+Space` or `Ctrl+Shift+Space`)
+/// can leak repeated characters into text editors on Wayland if held past key-repeat delay and
+/// the modifier is released slightly before the main key.
+pub fn shortcut_can_leak_text_on_hold(value: &str) -> bool {
+    let Ok(parsed) = parse_shortcut(value) else {
+        return false;
+    };
+    if parsed.modifiers.is_empty() {
+        return false;
+    }
+    if parse_function_key(&parsed.key).is_some() {
+        return false;
+    }
+    !matches!(
+        parsed.key.as_str(),
+        "Insert" | "Delete" | "Home" | "End" | "PageUp" | "PageDown" | "Pause" | "PrintScreen"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +229,7 @@ mod tests {
 
         let gnome = parse_shortcut("<Control><Alt>space").unwrap();
         assert_eq!(format_shortcut(&gnome), "Ctrl+Alt+Space");
+        assert_eq!(normalize_portal_shortcut("Press <Control>space"), "Ctrl+Space");
         assert_eq!(
             normalize_portal_shortcut("<Control><Shift>grave"),
             "Ctrl+Shift+`"
@@ -211,6 +238,13 @@ mod tests {
             shortcut_keycaps("Ctrl+Alt+Space"),
             vec!["Ctrl", "Alt", "Space"]
         );
+
+        assert!(shortcut_can_leak_text_on_hold("Ctrl+Space"));
+        assert!(shortcut_can_leak_text_on_hold("Press <Control>space"));
+        assert!(shortcut_can_leak_text_on_hold("Ctrl+Shift+Space"));
+        assert!(!shortcut_can_leak_text_on_hold("F8"));
+        assert!(!shortcut_can_leak_text_on_hold("Ctrl+F8"));
+        assert!(!shortcut_can_leak_text_on_hold("Pause"));
 
         let punct = parse_shortcut("Ctrl+.").unwrap();
         assert_eq!(format_shortcut(&punct), "Ctrl+.");
