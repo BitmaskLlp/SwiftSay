@@ -396,16 +396,15 @@ impl Desktop {
         let Target::Windows { foreground, focus } = *target else {
             return Delivery::ManualPaste;
         };
-        if target != &desktop_target()
-            || matches!(
-                window_class(foreground as HWND).as_str(),
-                "consolewindowclass" | "cascadia_hosting_window_class" | "virtualconsoleclass"
-            )
-        {
+        if target != &desktop_target() {
             return Delivery::ManualPaste;
         }
-        if !confirmed && !native_edit(focus as HWND) {
+        let terminal = is_terminal_window(foreground as HWND);
+        if !confirmed && (terminal || !native_edit(focus as HWND)) {
             return Delivery::NeedsConfirmation;
+        }
+        if terminal {
+            return self.deliver_terminal_paste(target, text);
         }
         let events = text
             .encode_utf16()
@@ -430,6 +429,75 @@ impl Desktop {
         if events.is_empty() || current_modifiers() != 0 || target != &desktop_target() {
             return Delivery::ManualPaste;
         }
+        let delivered = unsafe { SendInput(count, events.as_ptr(), size_of::<INPUT>() as i32) };
+        match delivered {
+            sent if sent == count => Delivery::Inserted,
+            0 => Delivery::ManualPaste,
+            _ => Delivery::Uncertain,
+        }
+    }
+
+    fn deliver_terminal_paste(&self, target: &Target, text: &str) -> Delivery {
+        if text.is_empty() || current_modifiers() != 0 || target != &desktop_target() {
+            return Delivery::ManualPaste;
+        }
+        if copy(text).is_err() || current_modifiers() != 0 || target != &desktop_target() {
+            return Delivery::ManualPaste;
+        }
+        // Send Shift+Insert (extended Insert key) so Windows Terminal, conhost,
+        // ConEmu, and Mintty paste from clipboard as bracketed text instead of
+        // forwarding raw Ctrl+V to CLI apps like Codex CLI.
+        let events = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_SHIFT,
+                        wScan: 0x2A,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_INSERT,
+                        wScan: 0x52,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_INSERT,
+                        wScan: 0x52,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_SHIFT,
+                        wScan: 0x2A,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let count = events.len() as u32;
         let delivered = unsafe { SendInput(count, events.as_ptr(), size_of::<INPUT>() as i32) };
         match delivered {
             sent if sent == count => Delivery::Inserted,
@@ -477,6 +545,16 @@ fn window_class(window: HWND) -> String {
     let mut class = [0u16; 64];
     let count = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
     String::from_utf16_lossy(&class[..count.max(0) as usize]).to_ascii_lowercase()
+}
+
+fn is_terminal_window(window: HWND) -> bool {
+    matches!(
+        window_class(window).as_str(),
+        "consolewindowclass"
+            | "cascadia_hosting_window_class"
+            | "virtualconsoleclass"
+            | "mintty"
+    )
 }
 
 fn native_edit(window: HWND) -> bool {

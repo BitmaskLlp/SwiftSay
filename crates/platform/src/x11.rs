@@ -30,6 +30,7 @@ use crate::{Callback, Delivery, Modifier, PlatformError, Shortcut, ShortcutEvent
 const KEY_PRESS: u8 = 2;
 const KEY_RELEASE: u8 = 3;
 const KEYSPACE: u32 = 0x20;
+const INSERT: u32 = 0xff63;
 const CONTROL_LEFT: u32 = 0xffe3;
 const CONTROL_RIGHT: u32 = 0xffe4;
 const SHIFT_LEFT: u32 = 0xffe1;
@@ -49,6 +50,7 @@ fn platform_error(error: impl std::fmt::Display) -> PlatformError {
 #[derive(Clone, Copy)]
 struct Atoms {
     clipboard: Atom,
+    primary: Atom,
     targets: Atom,
     utf8: Atom,
     plain: Atom,
@@ -68,6 +70,7 @@ impl Atoms {
         };
         Ok(Self {
             clipboard: intern(b"CLIPBOARD")?,
+            primary: Atom::from(AtomEnum::PRIMARY),
             targets: intern(b"TARGETS")?,
             utf8: intern(b"UTF8_STRING")?,
             plain: intern(b"text/plain;charset=utf-8")?,
@@ -227,6 +230,7 @@ impl FocusWatch {
 struct Clipboard {
     text: String,
     paste_target: Option<Window>,
+    primary: bool,
 }
 
 pub(crate) struct Desktop {
@@ -398,10 +402,15 @@ impl Desktop {
 
     pub(crate) fn copy(&self, text: &str) -> Result<(), PlatformError> {
         let _operation = self.clipboard_operation.lock().unwrap();
-        self.offer(text, None)
+        self.offer(text, None, false)
     }
 
-    fn offer(&self, text: &str, paste_target: Option<Window>) -> Result<(), PlatformError> {
+    fn offer(
+        &self,
+        text: &str,
+        paste_target: Option<Window>,
+        include_primary: bool,
+    ) -> Result<(), PlatformError> {
         // A text selection fits into a single ChangeProperty request.
         if text.len().saturating_add(32) > self.connection.maximum_request_bytes() {
             return Err(platform_error(
@@ -418,9 +427,19 @@ impl Desktop {
             *clipboard = None;
             return Err(platform_error("Another application owns the clipboard"));
         }
+        let primary = if include_primary {
+            let _ = self
+                .connection
+                .set_selection_owner(self.window, self.atoms.primary, CURRENT_TIME)
+                .and_then(|cookie| Ok(cookie.check()));
+            selection_owner(&self.connection, self.atoms.primary) == Some(self.window)
+        } else {
+            false
+        };
         *clipboard = Some(Clipboard {
             text: text.into(),
             paste_target,
+            primary,
         });
         Ok(())
     }
@@ -432,7 +451,7 @@ impl Desktop {
         else {
             return Delivery::ManualPaste;
         };
-        if !self.target_matches(target) || is_terminal(&self.connection, expected, self.atoms) {
+        if !self.target_matches(target) {
             return Delivery::ManualPaste;
         }
         if !confirmed {
@@ -442,10 +461,23 @@ impl Desktop {
         let Ok(mapping) = Mapping::read(&self.connection) else {
             return Delivery::ManualPaste;
         };
-        let (Some(control), Some(paste_key)) =
-            (mapping.key(CONTROL_LEFT), mapping.key(u32::from(b'v')))
-        else {
-            return Delivery::ManualPaste;
+        let terminal = is_terminal(&self.connection, expected, self.atoms);
+        let (modifiers, paste_key) = match (mapping.key(SHIFT_LEFT), mapping.key(INSERT)) {
+            // Prefer Shift+Insert universally: GUI apps paste from CLIPBOARD and
+            // terminals paste from PRIMARY without forwarding raw Ctrl+V to CLIs.
+            (Some(shift), Some(insert)) => (vec![shift], insert),
+            _ if terminal => match (
+                mapping.key(CONTROL_LEFT),
+                mapping.key(SHIFT_LEFT),
+                mapping.key(u32::from(b'v')),
+            ) {
+                (Some(control), Some(shift), Some(v)) => (vec![control, shift], v),
+                _ => return Delivery::ManualPaste,
+            },
+            _ => match (mapping.key(CONTROL_LEFT), mapping.key(u32::from(b'v'))) {
+                (Some(control), Some(v)) => (vec![control], v),
+                _ => return Delivery::ManualPaste,
+            },
         };
         let pointer = self
             .connection
@@ -473,10 +505,10 @@ impl Desktop {
             return Delivery::ManualPaste;
         }
         let transfers = self.transfers.load(Ordering::Acquire);
-        if self.offer(text, Some(expected)).is_err() {
+        if self.offer(text, Some(expected), true).is_err() {
             return Delivery::ManualPaste;
         }
-        let sent = self.paste(target, control, paste_key, pressed_modifiers);
+        let sent = self.paste(target, &modifiers, paste_key, pressed_modifiers);
         if sent != Delivery::Inserted {
             return sent;
         }
@@ -485,16 +517,23 @@ impl Desktop {
             if self.transfers.load(Ordering::Acquire) != transfers {
                 return Delivery::Inserted;
             }
-            if !self.target_matches(target)
-                || selection_owner(&self.connection, self.atoms.clipboard) != Some(self.window)
-            {
+            let owns_selection =
+                selection_owner(&self.connection, self.atoms.clipboard) == Some(self.window)
+                    || selection_owner(&self.connection, self.atoms.primary) == Some(self.window);
+            if !self.target_matches(target) || !owns_selection {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         Delivery::Uncertain
     }
-    fn paste(&self, target: &Target, control: u8, paste_key: u8, modifier_mask: u16) -> Delivery {
+    fn paste(
+        &self,
+        target: &Target,
+        modifiers: &[u8],
+        paste_key: u8,
+        modifier_mask: u16,
+    ) -> Delivery {
         use xkb::ConnectionExt;
         // Keep other clients from changing the checked focus or clipboard owner
         // while the X server consumes the paste key sequence.
@@ -517,17 +556,22 @@ impl Desktop {
         {
             return Delivery::ManualPaste;
         }
+        let mut sequence = Vec::with_capacity(modifiers.len() * 2 + 2);
+        for &modifier in modifiers {
+            sequence.push((KEY_PRESS, modifier));
+        }
+        sequence.push((KEY_PRESS, paste_key));
+        sequence.push((KEY_RELEASE, paste_key));
+        for &modifier in modifiers.iter().rev() {
+            sequence.push((KEY_RELEASE, modifier));
+        }
+        let first_modifier = modifiers.first().copied();
         let mut complete = true;
-        for (event, key) in [
-            (KEY_PRESS, control),
-            (KEY_PRESS, paste_key),
-            (KEY_RELEASE, paste_key),
-            (KEY_RELEASE, control),
-        ] {
+        for (event, key) in sequence {
             let sent = xtest::fake_input(connection, event, key, CURRENT_TIME, self.root, 0, 0, 0)
                 .is_ok_and(|cookie| cookie.check().is_ok());
             complete &= sent;
-            if !sent && event == KEY_PRESS && key == control {
+            if !sent && event == KEY_PRESS && Some(key) == first_modifier {
                 return Delivery::Uncertain;
             }
         }
@@ -689,13 +733,25 @@ fn is_terminal(connection: &RustConnection, window: Window, atoms: Atoms) -> boo
                 let class = String::from_utf8_lossy(&reply.value).to_ascii_lowercase();
                 [
                     "terminal",
+                    "ptyxis",
                     "konsole",
                     "xterm",
+                    "urxvt",
+                    "rxvt",
                     "kitty",
                     "alacritty",
                     "wezterm",
                     "foot",
                     "ghostty",
+                    "tilix",
+                    "terminator",
+                    "guake",
+                    "yakuake",
+                    "sakura",
+                    "contour",
+                    "tabby",
+                    "hyper",
+                    "rio",
                 ]
                 .iter()
                 .any(|name| class.contains(name))
@@ -756,12 +812,21 @@ impl EventLoop {
                 }
                 Ok(Some(Event::SelectionRequest(event))) => self.selection(event),
                 Ok(Some(Event::SelectionClear(event)))
-                    if event.selection == self.atoms.clipboard =>
+                    if event.selection == self.atoms.clipboard
+                        || event.selection == self.atoms.primary =>
                 {
                     let mut clipboard = self.clipboard.lock().unwrap();
-                    if selection_owner(&self.connection, self.atoms.clipboard) != Some(self.window)
-                    {
+                    let owns_clipboard =
+                        selection_owner(&self.connection, self.atoms.clipboard)
+                            == Some(self.window);
+                    let owns_primary =
+                        selection_owner(&self.connection, self.atoms.primary) == Some(self.window);
+                    if !owns_clipboard && !owns_primary {
                         *clipboard = None;
+                    } else if !owns_primary
+                        && let Some(entry) = clipboard.as_mut()
+                    {
+                        entry.primary = false;
                     }
                 }
                 Ok(Some(Event::FocusOut(event))) if event.mode == xproto::NotifyMode::NORMAL => {
@@ -827,7 +892,9 @@ impl EventLoop {
         let clipboard = self.clipboard.lock().unwrap();
         let mut matches_target = false;
         let success = clipboard.as_ref().is_some_and(|clipboard| {
-            if request.owner != self.window || request.selection != self.atoms.clipboard {
+            let valid_selection = request.selection == self.atoms.clipboard
+                || (clipboard.primary && request.selection == self.atoms.primary);
+            if request.owner != self.window || !valid_selection {
                 return false;
             }
             if request.target == self.atoms.targets {

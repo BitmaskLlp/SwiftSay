@@ -29,7 +29,7 @@ def deb_member(name, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/swiftsay"))
-    parser.add_argument("--version", default="0.1.0~preview1")
+    parser.add_argument("--version", default="0.1.1")
     parser.add_argument("--output", type=Path, default=Path("release/dist"))
     arguments = parser.parse_args()
     if not re.fullmatch(r"[0-9][A-Za-z0-9.+~:-]*", arguments.version):

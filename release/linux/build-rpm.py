@@ -256,7 +256,7 @@ def build_lead(nvra_label: str) -> bytes:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/swiftsay"))
-    parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--version", default="0.1.1")
     parser.add_argument("--release", default=f"1.{detect_dist_tag()}")
     parser.add_argument("--output", type=Path, default=Path("release/dist"))
     args = parser.parse_args()

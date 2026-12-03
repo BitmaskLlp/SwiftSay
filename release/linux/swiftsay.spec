@@ -1,5 +1,5 @@
 Name:           swiftsay
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Native desktop voice dictation with user-selected speech providers
 
@@ -53,5 +53,8 @@ install -Dm644 release/icons/hicolor/256x256/apps/in.bitmask.SwiftSay.png \
 %{_datadir}/pixmaps/in.bitmask.SwiftSay.png
 
 %changelog
+* Thu Dec 03 2026 SwiftSay Maintainers - 0.1.1-1
+- Use Shift+Insert with dual CLIPBOARD/PRIMARY selections for Wayland/X11 and Windows terminal auto-paste compatibility (fixes Codex CLI Ctrl+V image paste conflict)
+
 * Sat Nov 28 2026 SwiftSay Maintainers - 0.1.0-1
 - Initial Fedora RPM package with Wayland GlobalShortcuts, floating overlay, and performance optimizations

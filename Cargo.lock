@@ -5976,7 +5976,7 @@ dependencies = [
 
 [[package]]
 name = "swiftsay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gpui",
@@ -5994,7 +5994,7 @@ dependencies = [
 
 [[package]]
 name = "swiftsay-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "hound",
@@ -6003,11 +6003,11 @@ dependencies = [
 
 [[package]]
 name = "swiftsay-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "swiftsay-formatting"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regex",
  "serde",
@@ -6020,7 +6020,7 @@ dependencies = [
 
 [[package]]
 name = "swiftsay-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ashpd 0.12.3",
  "futures-util",
@@ -6033,7 +6033,7 @@ dependencies = [
 
 [[package]]
 name = "swiftsay-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -6052,14 +6052,14 @@ dependencies = [
 
 [[package]]
 name = "swiftsay-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "swiftsay-core",
 ]
 
 [[package]]
 name = "swiftsay-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",

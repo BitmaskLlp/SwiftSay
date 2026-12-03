@@ -26,15 +26,17 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{AutoPasteStatus, Delivery, PlatformError, wayland, wayland_copy};
+use crate::{AutoPasteStatus, Delivery, PlatformError, wayland, wayland_copy_both};
 
-// Linux input-event-codes.h keycodes for Ctrl+V.
-const KEY_LEFTCTRL: i32 = 29;
-const KEY_V: i32 = 47;
+// Linux input-event-codes.h keycodes for Shift+Insert.
+// Using Shift+Insert avoids raw Ctrl+V in terminals (where CLI tools like
+// Codex CLI bind Ctrl+V to image paste) while still pasting in GUI editors.
+const KEY_LEFTSHIFT: i32 = 42;
+const KEY_INSERT: i32 = 110;
 
 enum PasteCommand {
     Enable,
-    SendCtrlV(std_mpsc::SyncSender<bool>),
+    SendPaste(std_mpsc::SyncSender<bool>),
     Shutdown,
 }
 
@@ -126,13 +128,13 @@ impl WaylandPaste {
     }
 
     pub(crate) fn deliver(&self, text: &str) -> Delivery {
-        if wayland_copy(text).is_err() {
+        if wayland_copy_both(text).is_err() {
             return Delivery::ManualPaste;
         }
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         if self
             .commands
-            .send(PasteCommand::SendCtrlV(reply_tx))
+            .send(PasteCommand::SendPaste(reply_tx))
             .is_err()
         {
             return Delivery::Copied;
@@ -272,7 +274,7 @@ async fn open_session<'a>(
             command = commands.recv() => {
                 match command {
                     Some(PasteCommand::Shutdown) | None => return ConnectOutcome::Shutdown,
-                    Some(PasteCommand::SendCtrlV(reply)) => {
+                    Some(PasteCommand::SendPaste(reply)) => {
                         let _ = reply.send(false);
                     }
                     Some(PasteCommand::Enable) => {}
@@ -282,29 +284,29 @@ async fn open_session<'a>(
     }
 }
 
-async fn send_ctrl_v(
+async fn send_shift_insert(
     portal: &RemoteDesktop<'_>,
     session: &Session<'_, RemoteDesktop<'_>>,
 ) -> Result<(), String> {
-    // Allow wl-copy's newly published Wayland selection to settle in the compositor.
+    // Allow wl-copy's newly published Wayland selections to settle in the compositor.
     tokio::time::sleep(Duration::from_millis(35)).await;
     portal
-        .notify_keyboard_keycode(session, KEY_LEFTCTRL, KeyState::Pressed)
+        .notify_keyboard_keycode(session, KEY_LEFTSHIFT, KeyState::Pressed)
         .await
         .map_err(|e| e.to_string())?;
-    let press_v = portal
-        .notify_keyboard_keycode(session, KEY_V, KeyState::Pressed)
+    let press_insert = portal
+        .notify_keyboard_keycode(session, KEY_INSERT, KeyState::Pressed)
         .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let release_v = portal
-        .notify_keyboard_keycode(session, KEY_V, KeyState::Released)
+    let release_insert = portal
+        .notify_keyboard_keycode(session, KEY_INSERT, KeyState::Released)
         .await;
-    let release_ctrl = portal
-        .notify_keyboard_keycode(session, KEY_LEFTCTRL, KeyState::Released)
+    let release_shift = portal
+        .notify_keyboard_keycode(session, KEY_LEFTSHIFT, KeyState::Released)
         .await;
-    press_v
-        .and(release_v)
-        .and(release_ctrl)
+    press_insert
+        .and(release_insert)
+        .and(release_shift)
         .map_err(|e| e.to_string())?;
     tokio::time::sleep(Duration::from_millis(20)).await;
     Ok(())
@@ -321,7 +323,7 @@ async fn run_worker(shared: &SharedPasteState, commands: &mut UnboundedReceiver<
             );
             while let Some(command) = commands.recv().await {
                 match command {
-                    PasteCommand::SendCtrlV(reply) => {
+                    PasteCommand::SendPaste(reply) => {
                         let _ = reply.send(false);
                     }
                     PasteCommand::Shutdown => break,
@@ -394,12 +396,12 @@ async fn run_worker(shared: &SharedPasteState, commands: &mut UnboundedReceiver<
                     }
                 }
             }
-            Some(PasteCommand::SendCtrlV(reply)) => {
+            Some(PasteCommand::SendPaste(reply)) => {
                 // If a saved restore token exists (e.g. after suspend), try one silent restore.
                 if let Some(saved) = load_token() {
                     match open_session(&portal, Some(&saved), false, commands).await {
                         ConnectOutcome::Connected(session) => {
-                            let ok = send_ctrl_v(&portal, &session).await.is_ok();
+                            let ok = send_shift_insert(&portal, &session).await.is_ok();
                             let _ = reply.send(ok);
                             if ok {
                                 active_session = Some(session);
@@ -453,8 +455,8 @@ async fn run_active_session<'a>(
                     Some(PasteCommand::Enable) => {
                         shared.set(AutoPasteStatus::Active, None);
                     }
-                    Some(PasteCommand::SendCtrlV(reply)) => {
-                        match send_ctrl_v(portal, &session).await {
+                    Some(PasteCommand::SendPaste(reply)) => {
+                        match send_shift_insert(portal, &session).await {
                             Ok(()) => {
                                 let _ = reply.send(true);
                             }

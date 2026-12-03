@@ -445,10 +445,29 @@ impl Platform {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_copy(text: &str) -> Result<(), PlatformError> {
+    wayland_copy_selection(text, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_copy_both(text: &str) -> Result<(), PlatformError> {
+    wayland_copy_selection(text, false)?;
+    // Populate PRIMARY best-effort so Shift+Insert works in terminals that
+    // paste from PRIMARY (e.g. VTE/Ptyxis, Alacritty, Kitty, Ghostty, Konsole)
+    // as well as GUI apps that paste from CLIPBOARD.
+    let _ = wayland_copy_selection(text, true);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_copy_selection(text: &str, primary: bool) -> Result<(), PlatformError> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("wl-copy")
+    let mut command = Command::new("wl-copy");
+    if primary {
+        command.arg("--primary");
+    }
+    let mut child = command
         .args(["--type", "text/plain;charset=utf-8"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

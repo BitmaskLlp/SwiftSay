@@ -46,7 +46,7 @@ Section "SwiftSay"
   CreateShortcut "$SMPROGRAMS\SwiftSay\SwiftSay.lnk" "$INSTDIR\swiftsay.exe" "" "$INSTDIR\swiftsay.ico" 0
   WriteRegStr HKCU "Software\SwiftSay" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwiftSay" "DisplayName" "SwiftSay"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwiftSay" "DisplayVersion" "0.1.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwiftSay" "DisplayVersion" "0.1.1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwiftSay" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwiftSay" "DisplayIcon" "$INSTDIR\swiftsay.ico"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SwiftSay" "NoModify" 1
